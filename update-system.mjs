@@ -811,6 +811,17 @@ export function mergeSystemOverlays(files, targetRef, ctx = {}) {
       return false;
     }
   };
+  // The merge runs on blobs, which hold git's stored form (LF for text). The
+  // worktree gets what a checkout of that content would write, so a path a
+  // checkout gives CRLF (`eol=crlf`, `core.autocrlf=true`) keeps CRLF on disk.
+  const checkoutForm = (file, content) => {
+    const id = execFileSync('git', ['hash-object', '-w', '--no-filters', '--stdin'], {
+      cwd: root, input: content, encoding: 'utf-8', timeout: gitTimeoutMs(['hash-object']),
+    }).trim();
+    return execFileSync('git', ['cat-file', '--filters', `--path=${file}`, id], {
+      cwd: root, timeout: gitTimeoutMs(['cat-file']), maxBuffer: 256 * 1024 * 1024,
+    });
+  };
   const scratch = mkdtempSync(join(tmpdir(), 'career-ops-overlay-'));
   try {
     return files.map((file) => {
@@ -852,9 +863,9 @@ export function mergeSystemOverlays(files, targetRef, ctx = {}) {
       // merge-file exits with the number of conflicts (at most 127), or a
       // negative value on error, which a binary file produces.
       const sideIds = { base, local, upstream };
-      if (result.status === 0) return { file, status: 'merged', ...sideIds, content: result.stdout };
+      if (result.status === 0) return { file, status: 'merged', ...sideIds, content: checkoutForm(file, result.stdout) };
       if (result.status > 0 && result.status < 128) {
-        return { file, status: 'conflict', ...sideIds, content: result.stdout, conflicts: result.status };
+        return { file, status: 'conflict', ...sideIds, content: checkoutForm(file, result.stdout), conflicts: result.status };
       }
       return { file, status: 'kept', ...sideIds, reason: `git merge-file could not merge it (${String(result.stderr).trim() || `exit ${result.status}`})` };
     });
@@ -999,24 +1010,41 @@ export function pairOverlayBase(backupBranch, ctx = {}) {
 /**
  * Put back the overlay base paired with the backup rollback restored. A
  * backup with no pair predates overlays, so no base existed then: the ref is
- * deleted. A failed write throws, so rollback can say so instead of reporting
- * a clean finish over the wrong ancestor.
+ * deleted, but only once the lookup confirms the pair is absent: a lookup or
+ * write that fails throws, so rollback can say so (and be retried) instead of
+ * reporting a clean finish over the wrong ancestor.
+ *
+ * A file rollback could not restore still holds the update's content, so it
+ * keeps its current base (`keep`): its base must match what is on disk.
  *
  * @param {string} backupBranch - The backup branch rollback restored.
- * @param {{git?: Function}} [ctx] - Injectable git runner, for tests.
- * @returns {string|null} The restored commit, or null when the ref was removed.
+ * @param {{git?: Function, root?: string, keep?: string[]}} [ctx] - `git` and
+ *   `root` are test seams; `keep` lists files rollback left as they were.
+ * @returns {string|null} The commit OVERLAY_BASE_REF now names, or null when removed.
  */
 export function restoreOverlayBase(backupBranch, ctx = {}) {
   const runGit = ctx.git || git;
-  let paired = null;
-  try {
-    paired = runGit('rev-parse', '--verify', '--quiet', `${overlayBaseRefForBackup(backupBranch)}^{commit}`) || null;
-  } catch {
-    paired = null;
+  const lookup = (ref) => runGit('for-each-ref', '--format=%(objectname)', ref).split('\n')[0].trim() || null;
+  let restored = lookup(overlayBaseRefForBackup(backupBranch));
+  const keep = (ctx.keep || []).filter(Boolean);
+  if (keep.length > 0) {
+    const entriesOf = (commit) => new Map(commit
+      ? runGit('ls-tree', '-r', '-z', commit).split('\0').filter(Boolean).map((line) => {
+        const tab = line.indexOf('\t');
+        return [line.slice(tab + 1), line.slice(0, tab).split(' ')[2]];
+      })
+      : []);
+    const current = entriesOf(lookup(OVERLAY_BASE_REF));
+    const next = entriesOf(restored);
+    for (const file of keep) {
+      if (current.has(file)) next.set(file, current.get(file));
+      else next.delete(file);
+    }
+    restored = overlayBaseCommit(next, ctx.root || ROOT);
   }
-  if (paired) {
-    runGit('update-ref', OVERLAY_BASE_REF, paired);
-    return paired;
+  if (restored) {
+    runGit('update-ref', OVERLAY_BASE_REF, restored);
+    return restored;
   }
   runGit('update-ref', '-d', OVERLAY_BASE_REF);
   return null;
@@ -1045,6 +1073,31 @@ export function pruneOverlayRuns(ctx = {}) {
     pruned.push(entry.name);
   }
   return pruned;
+}
+
+/**
+ * Put each overlay's saved local version back over the worktree file, after a
+ * failed update restored system paths from HEAD: an uncommitted overlay edit
+ * is in no commit, only in its saved copy (#4326).
+ *
+ * @param {{file: string, copy?: string}[]} overlays - Planned merges with their copies.
+ * @param {{root?: string}} [ctx]
+ * @returns {string[]} Files that could not be put back.
+ */
+export function restoreOverlayCopies(overlays, ctx = {}) {
+  const root = ctx.root || ROOT;
+  const failed = [];
+  for (const { file, copy } of overlays) {
+    if (!copy) continue;
+    try {
+      copyFileSync(copy, join(root, ...file.split('/')));
+      console.error(`Put back your local version of ${file} (the copy in ${copy} stays).`);
+    } catch (err) {
+      failed.push(file);
+      console.error(`Could not put back your local version of ${file} (${err.message}); it is in ${copy}.`);
+    }
+  }
+  return failed;
 }
 
 /** The update commit message, naming any file it merged an overlay into. */
@@ -5542,6 +5595,16 @@ async function apply() {
     // the local list, which must not be empty on the first upgrade to this layout.
     adoptTargetManifest(remoteSystemPaths);
     const manifestUserPaths = effectiveUserPaths();
+    // Overlay declarations are checked against the installed and the target
+    // manifest together (#4326): a listed file upstream has since dropped must
+    // reach the ordinary deletion handling, not a "not a system file" refusal.
+    let installedSystemPaths = [];
+    try {
+      installedSystemPaths = manifestSystemPathsAt('HEAD').paths;
+    } catch {
+      // Unreadable: the two lists below still cover every current file.
+    }
+    const overlayManifest = mergePathLists(SYSTEM_PATHS, remoteSystemPaths, installedSystemPaths);
     const validatedManifestPaths = assertCanonicalManifestPaths(
       mergePathLists(SYSTEM_PATHS, remoteSystemPaths, BOOTSTRAP_PATHS),
       'Merged updater manifest',
@@ -5614,7 +5677,7 @@ async function apply() {
         // reads it as upstream's), and tell the child to merge from the copy.
         // A copy that fails stops the update: the checkout below would leave
         // the local version nowhere.
-        const declaredOverlays = localOverlayPaths(ROOT, SYSTEM_PATHS, dataRoot);
+        const declaredOverlays = localOverlayPaths(ROOT, overlayManifest, dataRoot);
         const overlayRunDir = join(overlayArtifactRoot(), backupBranch);
         const overlaySources = [];
         for (const file of reexecFiles.filter((f) => declaredOverlays.includes(f))) {
@@ -5750,7 +5813,7 @@ async function apply() {
     // files go in this run's directory under the git dir (overlayArtifactRoot),
     // where the parent also saved any overlaid updater file before its
     // bootstrap checkout: that copy, not the worktree, holds the local version.
-    const overlayFiles = localOverlayPaths(ROOT, SYSTEM_PATHS, dataRoot)
+    const overlayFiles = localOverlayPaths(ROOT, overlayManifest, dataRoot)
       .filter((file) => updatePaths.some((path) => pathMatchesManifest(file, path)));
     const overlayArtifacts = overlayFiles.length > 0 ? overlayArtifactRoot() : '';
     const overlayRunDir = overlayArtifacts ? join(overlayArtifacts, backupBranch) : '';
@@ -5963,6 +6026,7 @@ async function apply() {
           const written = mergePathLists(updated, batchAttempted).filter((p) => p !== path);
           restoreAfterFailedUpdate(written, initialStatusPaths, { what: 'system path(s) it had already updated', exclude: preservedPaths });
           restoreAfterFailedUpdate([path], initialStatusPaths, { what: `path it stopped on (${path})`, exclude: preservedPaths });
+          restoreOverlayCopies(overlayMerges);
           throw err;
         }
         skippedPaths.push(path);
@@ -5978,20 +6042,14 @@ async function apply() {
     // fails is handled like a failed checkout: restore what the update wrote,
     // then put each overlay's saved local version back over it.
     try {
-      for (const { file, content } of overlayMerges) {
+      for (const { file, content, copy } of overlayMerges) {
         writeFileSync(join(ROOT, ...file.split('/')), content);
-        console.log(`Merged your overlay into the new upstream version: ${file}`);
+        console.log(`Merged your overlay into the new upstream version: ${file} (your version before the merge: ${copy})`);
       }
     } catch (err) {
       console.error(`Update stopped while writing a merged overlay (${err.message}).`);
       restoreAfterFailedUpdate(mergePathLists(updated, batchAttempted), initialStatusPaths, { what: 'system path(s) it had already updated', exclude: preservedPaths });
-      for (const { file, copy } of overlayMerges) {
-        try {
-          copyFileSync(copy, join(ROOT, ...file.split('/')));
-        } catch (restoreErr) {
-          console.error(`Could not put back your local version of ${file} (${restoreErr.message}); it is in ${copy}.`);
-        }
-      }
+      restoreOverlayCopies(overlayMerges);
       throw err;
     }
 
@@ -6139,6 +6197,7 @@ async function apply() {
       console.error(`Aborting: could not validate user-layer safety (${err.message}).`);
       try {
         revertPaths(updated, initialStatusPaths, { exclude: preservedPaths });
+        restoreOverlayCopies(overlayMerges);
       } catch (revertErr) {
         // If the revert itself fails (likely whatever broke `git
         // status` also broke `git checkout --`), don't lose the
@@ -6163,6 +6222,7 @@ async function apply() {
       const violation = new Error('Update aborted: user files were touched.');
       try {
         revertPaths([...updated], initialStatusPaths, { exclude: preservedPaths });
+        restoreOverlayCopies(overlayMerges);
       } catch (revertErr) {
         // If the revert itself fails, don't lose the safety-violation
         // diagnostic — chain it via `cause` so the user sees both.
@@ -6763,9 +6823,23 @@ function rollback() {
     clearStagedUpdate();
     // Nor the merge bases the update recorded for overlaid files (#4326):
     // merging against them would read that update's changes as local reverts.
-    let overlayBaseRestored = true;
+    // An overlaid file the loop above left untouched still holds the update's
+    // content: it keeps its current base, and the rollback is incomplete.
+    const restoredSet = new Set(restored);
+    const overlaySkipped = restoreFiles.filter((file) => {
+      if (restoredSet.has(file)) return false;
+      try {
+        return Boolean(git('rev-parse', '--verify', '--quiet', `${OVERLAY_BASE_REF}:${file}`));
+      } catch {
+        return false;
+      }
+    });
+    let overlayBaseRestored = overlaySkipped.length === 0;
+    if (!overlayBaseRestored) {
+      console.error(`Rollback warning: overlaid file(s) left at the updated version: ${overlaySkipped.join(', ')}. Fix the paths named above and run rollback again.`);
+    }
     try {
-      restoreOverlayBase(latest);
+      restoreOverlayBase(latest, { keep: overlaySkipped });
     } catch (err) {
       overlayBaseRestored = false;
       console.error(`Rollback warning: could not restore ${OVERLAY_BASE_REF} for ${latest} (${err.message}).`);
@@ -6779,7 +6853,7 @@ function rollback() {
 
     const summary = `Restored ${restored.length} file(s) from ${latest}, removed ${removed.length} target-only file(s).`;
     if (!overlayBaseRestored) {
-      console.error(`Rollback incomplete. ${summary} The overlay merge base was not restored (see above).`);
+      console.error(`Rollback incomplete. ${summary} Overlaid files or their merge base were not restored (see above).`);
       process.exitCode = 1;
     } else if (dependencies.ok) {
       console.log(`Rollback complete. ${summary}`);

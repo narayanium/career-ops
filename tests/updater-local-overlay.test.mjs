@@ -31,6 +31,7 @@ import {
   pairOverlayBase,
   restoreOverlayBase,
   pruneOverlayRuns,
+  restoreOverlayCopies,
   updateCommitMessage,
 } from '../update-system.mjs';
 
@@ -254,10 +255,28 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
 
     // 6. Rollback restores the base each backup replaced, including "none
     //    yet"; a backup with no pair predates overlays and removes the ref.
+    // A file rollback could not restore keeps the base matching its content.
+    const beforeRollback = g('rev-parse', `${OVERLAY_BASE_REF}:${FILE}`);
+    const keptBase = restoreOverlayBase(BACKUP_2, { git: g, root: dir, keep: [FILE] });
+    if (g('rev-parse', `${keptBase}:${FILE}`) === beforeRollback && g('rev-parse', OVERLAY_BASE_REF) === keptBase) {
+      pass('rollback keeps the current base for an overlaid file it left untouched');
+    } else {
+      fail('a skipped file must keep its current base');
+    }
     if (restoreOverlayBase(BACKUP_2, { git: g }) === afterFirst && g('rev-parse', OVERLAY_BASE_REF) === afterFirst) {
       pass('rollback puts back the previous merge base');
     } else {
       fail('rollback did not restore the paired base');
+    }
+    const lookupFails = (...args) => {
+      if (args[0] === 'for-each-ref') throw new Error('git timed out');
+      return g(...args);
+    };
+    if (threw(() => restoreOverlayBase(BACKUP_3, { git: lookupFails }))?.message === 'git timed out'
+        && g('rev-parse', OVERLAY_BASE_REF) === afterFirst) {
+      pass('a failed pair lookup is reported, and the current base is not deleted');
+    } else {
+      fail('a lookup failure must throw before anything is deleted');
     }
     restoreOverlayBase(BACKUP_1, { git: g });
     if (overlayBaseBlob(FILE, c4, { git: g }) === g('rev-parse', `${c1}:${FILE}`)) {
@@ -313,8 +332,8 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
     g('config', 'core.autocrlf', 'true');
     write(dir, FILE, LOCAL1.replace(/\n/g, '\r\n'));
     const [crlf] = mergeSystemOverlays([FILE], c2, { root: dir });
-    if (crlf.status === 'merged' && String(crlf.content) === MERGED2) {
-      pass('a CRLF worktree merges line by line, not as one whole-file conflict');
+    if (crlf.status === 'merged' && String(crlf.content) === MERGED2.replace(/\n/g, '\r\n')) {
+      pass('a CRLF worktree merges line by line, and the merge is written back as CRLF');
     } else {
       fail(`CRLF worktree: ${crlf.status} ${JSON.stringify(String(crlf.content))}`);
     }
@@ -411,6 +430,17 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
       fail(`exclusive creation: ${merge} ${again?.message}`);
     }
 
+    // After a failed update restored from HEAD, the saved copy goes back.
+    write(dir, FILE, 'restored from HEAD\n');
+    const copy = saveOverlayArtifact(join(root, BACKUP_3), FILE, { content: 'uncommitted edit\n' });
+    const notPutBack = restoreOverlayCopies([{ file: FILE, copy }, { file: 'sys/none.txt' }], { root: dir });
+    if (notPutBack.length === 0 && read(dir, FILE) === 'uncommitted edit\n') {
+      pass('a failed update puts each overlay\'s saved local version back');
+    } else {
+      fail(`restoreOverlayCopies: ${JSON.stringify(notPutBack)} ${read(dir, FILE)}`);
+    }
+    rmSync(join(root, BACKUP_3), { recursive: true, force: true });
+
     writeOverlayPending(root, { [FILE]: { local: 'a'.repeat(40), upstream: 'b'.repeat(40) } });
     const roundTrip = readOverlayPending(root);
     writeOverlayPending(root, {});
@@ -475,7 +505,7 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
   const configured = at('snapshotConfiguredTemplateVariantsAcrossProfiles(', localEdits);
   const conflictStop = at('throw new Error(`Overlay merge conflict', configured);
   const checkout = at('checkoutSystemPathsBatched(', conflictStop);
-  const writeMerged = at('for (const { file, content } of overlayMerges)', checkout);
+  const writeMerged = at('for (const { file, content, copy } of overlayMerges)', checkout);
   const writeRestore = at('restoreAfterFailedUpdate(mergePathLists(updated, batchAttempted)', writeMerged);
   const commit = at('updateCommitMessage(remote, overlayMerges', writeRestore);
   const record = at('writeOverlayBase(nextOverlayBase(overlayResults, preservedSet, targetCommit))', commit);
@@ -486,6 +516,21 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
   } else {
     fail(`child order broken: ${JSON.stringify({ plan, bootstrapStop, localEdits, configured, conflictStop, checkout, writeMerged, writeRestore, commit, record })}`);
   }
+  const declarations = body.match(/localOverlayPaths\(ROOT, (\w+), dataRoot\)/g) || [];
+  if (declarations.length === 2 && declarations.every((d) => d.includes('overlayManifest'))
+      && /const overlayManifest = mergePathLists\(SYSTEM_PATHS, remoteSystemPaths, installedSystemPaths\)/.test(body)) {
+    pass('both processes validate declarations against the installed and target manifests together');
+  } else {
+    fail(`declarations must use the union manifest: ${JSON.stringify(declarations)}`);
+  }
+  const checkoutFail = at('Update stopped while checking out');
+  const checkoutRestore = at('restoreOverlayCopies(overlayMerges)', checkoutFail);
+  const restores = body.split('restoreOverlayCopies(overlayMerges)').length - 1;
+  if (checkoutFail !== -1 && checkoutRestore > checkoutFail && checkoutRestore < at('throw err;', checkoutFail) + 20 && restores === 4) {
+    pass('saved overlays are put back on every failure path that restores from HEAD');
+  } else {
+    fail(`restoreOverlayCopies calls: ${restores}`);
+  }
   if (/planOnly: updateForce/.test(body)) pass('--force skips running merges');
   else fail('mergeSystemOverlays must get planOnly: updateForce');
   if (/handoff: authenticatedReexec \? process\.env\.CAREER_OPS_UPDATE_OVERLAY_SOURCES : undefined/.test(body)) {
@@ -495,8 +540,10 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
   }
 
   const rollbackBody = source.slice(source.indexOf('function rollback() {'));
-  if (/try \{\s*restoreOverlayBase\(latest\);\s*\} catch/.test(rollbackBody) && rollbackBody.includes('Rollback incomplete. ${summary} The overlay merge base')) {
-    pass('rollback restores the overlay base and reports a failure to');
+  if (/try \{\s*restoreOverlayBase\(latest, \{ keep: overlaySkipped \}\);\s*\} catch/.test(rollbackBody)
+      && /let overlayBaseRestored = overlaySkipped\.length === 0;/.test(rollbackBody)
+      && rollbackBody.includes('Rollback incomplete. ${summary} Overlaid files or their merge base')) {
+    pass('rollback restores the overlay base, keeps it for skipped files, and reports either failure');
   } else {
     fail('rollback must call restoreOverlayBase and report its failure');
   }
