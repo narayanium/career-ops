@@ -598,9 +598,14 @@ const BLOB_ID_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
  * @param {string[]} [systemPaths=SYSTEM_PATHS] - Manifest the entries must fall under.
  * @param {string} [dataRoot=root] - Data root holding the declaration (the
  *   checkout unless CAREER_OPS_ROOT or a marker file moves the user layer).
+ * @param {(path: string) => boolean} [shipped] - Whether a release ever
+ *   shipped the file as a file. apply() checks the installed and target
+ *   trees, so a file upstream has since removed still passes; a name that was
+ *   only ever a directory, or a file under a shipped prefix that no release
+ *   had, is refused.
  * @returns {string[]} Overlaid files. Empty when the file is absent.
  */
-export function localOverlayPaths(root = ROOT, systemPaths = SYSTEM_PATHS, dataRoot = root) {
+export function localOverlayPaths(root = ROOT, systemPaths = SYSTEM_PATHS, dataRoot = root, shipped = null) {
   const file = join(dataRoot, SYSTEM_OVERLAY_FILE);
   if (!existsSync(file)) return [];
   const declared = parseLocalPaths(readFileSync(file, 'utf-8'));
@@ -616,6 +621,8 @@ export function localOverlayPaths(root = ROOT, systemPaths = SYSTEM_PATHS, dataR
       const absolute = join(root, ...path.split('/'));
       if (systemPaths.includes(`${path}/`) || (existsSync(absolute) && statSync(absolute).isDirectory())) {
         reason = 'it is a directory; list files one per line';
+      } else if (shipped && !shipped(path)) {
+        reason = 'neither the installed version nor the update ships it as a file, so there is nothing to merge with';
       }
     }
     if (reason) throw new Error(`${SYSTEM_OVERLAY_FILE}: refusing "${path}" — ${reason}`);
@@ -885,14 +892,21 @@ export function mergeSystemOverlays(files, targetRef, ctx = {}) {
  * this run wrote it: no older than the run's backup branch, with the worktree
  * now holding the target's version. An older `.bak` is never merged.
  *
+ * That parent goes on with its checkout even when the `.bak` copy fails. A
+ * file it replaced that way, holding a committed customization (HEAD's blob
+ * is neither the target's nor the merge base), is reported in `lost`: merging
+ * the checkout would silently drop the customization, so the caller stops.
+ *
  * @param {string[]} files - Overlaid files.
  * @param {{handoff?: string, runDir: string, backupBranch: string,
  *   targetRef: string, root?: string}} ctx
- * @returns {Map<string, string>} file → absolute path of its local version.
+ * @returns {{sources: Map<string, string>, lost: string[]}} `sources`: file →
+ *   absolute path of its local version.
  */
 export function bootstrapOverlaySources(files, ctx) {
   const root = ctx.root || ROOT;
   const sources = new Map();
+  const lost = [];
   if (ctx.handoff !== undefined) {
     let listed = [];
     try {
@@ -903,24 +917,33 @@ export function bootstrapOverlaySources(files, ctx) {
     for (const file of files) {
       if (Array.isArray(listed) && listed.includes(file)) sources.set(file, join(ctx.runDir, ...file.split('/')));
     }
-    return sources;
+    return { sources, lost };
   }
   const since = backupTimestamp(ctx.backupBranch);
-  if (!since) return sources;
-  for (const file of files) {
-    const bak = join(root, ...`${file}.bak`.split('/'));
+  const runGit = (...args) => gitIn(root, ...args);
+  const blobAt = (rev, file) => {
     try {
-      // The branch name keeps whole seconds, so `since` is at or before the
-      // moment the branch, and then the copy, were written.
-      if (statSync(bak).mtimeMs < since) continue;
-      const worktree = gitIn(root, 'hash-object', `--path=${file}`, '--', join(root, ...file.split('/')));
-      const target = gitIn(root, 'rev-parse', '--verify', '--quiet', `${ctx.targetRef}:${file}`);
-      if (worktree === target) sources.set(file, bak);
+      return runGit('rev-parse', '--verify', '--quiet', `${rev}:${file}`) || null;
     } catch {
-      // No copy from this run.
+      return null;
     }
+  };
+  for (const file of files) {
+    const absolute = join(root, ...file.split('/'));
+    const target = blobAt(ctx.targetRef, file);
+    if (!target || !existsSync(absolute)) continue;
+    if (runGit('hash-object', `--path=${file}`, '--', absolute) !== target) continue;
+    const bak = join(root, ...`${file}.bak`.split('/'));
+    // The branch name keeps whole seconds, so `since` is at or before the
+    // moment the branch, and then the copy, were written.
+    if (since && existsSync(bak) && statSync(bak).mtimeMs >= since) {
+      sources.set(file, bak);
+      continue;
+    }
+    const head = blobAt('HEAD', file);
+    if (head && head !== target && head !== overlayBaseBlob(file, ctx.targetRef, { git: runGit })) lost.push(file);
   }
-  return sources;
+  return { sources, lost };
 }
 
 /**
@@ -5605,6 +5628,14 @@ async function apply() {
       // Unreadable: the two lists below still cover every current file.
     }
     const overlayManifest = mergePathLists(SYSTEM_PATHS, remoteSystemPaths, installedSystemPaths);
+    // ...and each must be a file the installed tree or the target tree holds.
+    const overlayShipped = (path) => ['HEAD', targetCommit].some((rev) => {
+      try {
+        return gitQuiet('cat-file', '-t', `${rev}:${path}`) === 'blob';
+      } catch {
+        return false;
+      }
+    });
     const validatedManifestPaths = assertCanonicalManifestPaths(
       mergePathLists(SYSTEM_PATHS, remoteSystemPaths, BOOTSTRAP_PATHS),
       'Merged updater manifest',
@@ -5677,7 +5708,7 @@ async function apply() {
         // reads it as upstream's), and tell the child to merge from the copy.
         // A copy that fails stops the update: the checkout below would leave
         // the local version nowhere.
-        const declaredOverlays = localOverlayPaths(ROOT, overlayManifest, dataRoot);
+        const declaredOverlays = localOverlayPaths(ROOT, overlayManifest, dataRoot, overlayShipped);
         const overlayRunDir = join(overlayArtifactRoot(), backupBranch);
         const overlaySources = [];
         for (const file of reexecFiles.filter((f) => declaredOverlays.includes(f))) {
@@ -5813,11 +5844,11 @@ async function apply() {
     // files go in this run's directory under the git dir (overlayArtifactRoot),
     // where the parent also saved any overlaid updater file before its
     // bootstrap checkout: that copy, not the worktree, holds the local version.
-    const overlayFiles = localOverlayPaths(ROOT, overlayManifest, dataRoot)
+    const overlayFiles = localOverlayPaths(ROOT, overlayManifest, dataRoot, overlayShipped)
       .filter((file) => updatePaths.some((path) => pathMatchesManifest(file, path)));
     const overlayArtifacts = overlayFiles.length > 0 ? overlayArtifactRoot() : '';
     const overlayRunDir = overlayArtifacts ? join(overlayArtifacts, backupBranch) : '';
-    const overlayLocalSources = overlayFiles.length > 0
+    const { sources: overlayLocalSources, lost: overlayLost } = overlayFiles.length > 0
       ? bootstrapOverlaySources(overlayFiles, {
         // Trusted only from an authenticated parent; without it, only a .bak
         // this run wrote is used (see bootstrapOverlaySources).
@@ -5826,7 +5857,18 @@ async function apply() {
         backupBranch,
         targetRef: targetCommit,
       })
-      : new Map();
+      : { sources: new Map(), lost: [] };
+    // A parent from before overlays replaced these with no copy: merging the
+    // checkout would drop the committed customization without a word. Stop;
+    // the parent restores its checkout from HEAD, which still holds it.
+    if (overlayLost.length > 0 && !updateForce) {
+      throw new Error(
+        `The updater that started this run replaced overlaid file(s) without saving a copy: ${overlayLost.join(', ')}. `
+        + 'Nothing was changed. Your committed version is in HEAD; if the file still shows the upstream version, '
+        + `run \`git checkout HEAD -- ${overlayLost.join(' ')}\`. Then run the update again (a transient copy failure `
+        + `clears), remove the file from ${SYSTEM_OVERLAY_FILE}, or run with --force to take the upstream version.`,
+      );
+    }
     const overlayPending = overlayArtifacts ? readOverlayPending(overlayArtifacts) : {};
     // --force takes upstream's version, so no merge is run for it to wait on.
     const overlayResults = overlayFiles.length > 0
@@ -6197,7 +6239,6 @@ async function apply() {
       console.error(`Aborting: could not validate user-layer safety (${err.message}).`);
       try {
         revertPaths(updated, initialStatusPaths, { exclude: preservedPaths });
-        restoreOverlayCopies(overlayMerges);
       } catch (revertErr) {
         // If the revert itself fails (likely whatever broke `git
         // status` also broke `git checkout --`), don't lose the
@@ -6206,6 +6247,10 @@ async function apply() {
           `Validation failed (${err.message}) and revert also failed (${revertErr.message})`,
           { cause: err },
         );
+      } finally {
+        // A revert that failed partway may already have reset an overlay
+        // to HEAD; its uncommitted version is only in the saved copy (#4326).
+        restoreOverlayCopies(overlayMerges);
       }
       throw err;
     }
@@ -6222,7 +6267,6 @@ async function apply() {
       const violation = new Error('Update aborted: user files were touched.');
       try {
         revertPaths([...updated], initialStatusPaths, { exclude: preservedPaths });
-        restoreOverlayCopies(overlayMerges);
       } catch (revertErr) {
         // If the revert itself fails, don't lose the safety-violation
         // diagnostic — chain it via `cause` so the user sees both.
@@ -6230,6 +6274,8 @@ async function apply() {
           `Safety violation (${violation.message}) and revert also failed (${revertErr.message})`,
           { cause: violation },
         );
+      } finally {
+        restoreOverlayCopies(overlayMerges);
       }
       console.error(`User file(s) left as-is (your content was NOT overwritten):`);
       for (const f of violatedUserPaths) console.error(`  ${f}`);

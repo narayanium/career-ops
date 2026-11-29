@@ -145,6 +145,19 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
     const dirEntry = threw(() => localOverlayPaths(dir, ['sys/'], data));
     if (dirEntry && /is a directory/.test(dirEntry.message)) pass('refuses a manifest directory named without its slash');
     else fail(`"sys" must be refused as a directory: ${dirEntry?.message}`);
+
+    // apply() passes a check against the installed and target trees: a file
+    // under a shipped prefix that no release had is refused by name.
+    write(data, SYSTEM_OVERLAY_FILE, 'sys/a.txt\nsys/never.txt\n');
+    const shipped = (path) => path === 'sys/a.txt';
+    const never = threw(() => localOverlayPaths(dir, system, data, shipped));
+    write(data, SYSTEM_OVERLAY_FILE, 'sys/a.txt\n');
+    if (never && /"sys\/never\.txt"/.test(never.message) && /nothing to merge with/.test(never.message)
+        && localOverlayPaths(dir, system, data, shipped).length === 1) {
+      pass('refuses a file neither the installed version nor the update ships');
+    } else {
+      fail(`never-shipped file: ${never?.message}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(data, { recursive: true, force: true });
@@ -386,7 +399,7 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
     write(dir, FILE, LOCAL1);
     saveOverlayArtifact(runDir, FILE, { from: join(dir, FILE) });
     g('checkout', c2, '--', FILE);
-    const listed = bootstrapOverlaySources([FILE, 'sys/other.txt'], {
+    const { sources: listed } = bootstrapOverlaySources([FILE, 'sys/other.txt'], {
       handoff: JSON.stringify([FILE]), runDir, backupBranch: BACKUP_1, targetRef: c2, root: dir,
     });
     const [boot] = mergeSystemOverlays([FILE], c2, { root: dir, localSources: listed });
@@ -401,13 +414,33 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
     //     (#2337). Only a copy this run wrote is used.
     copyFileSync(join(runDir, 'sys', 'a.txt'), join(dir, `${FILE}.bak`));
     const fresh = bootstrapOverlaySources([FILE], { runDir, backupBranch: BACKUP_1, targetRef: c2, root: dir });
-    if (fresh.get(FILE) === join(dir, 'sys', 'a.txt.bak')) pass('without a handoff, a .bak this run wrote is the local version');
-    else fail(`legacy parent: ${JSON.stringify([...fresh])}`);
+    if (fresh.sources.get(FILE) === join(dir, 'sys', 'a.txt.bak') && fresh.lost.length === 0) {
+      pass('without a handoff, a .bak this run wrote is the local version');
+    } else {
+      fail(`legacy parent: ${JSON.stringify([...fresh.sources])}`);
+    }
     const past = new Date('2025-06-01T00:00:00Z');
     utimesSync(join(dir, `${FILE}.bak`), past, past);
     const stale = bootstrapOverlaySources([FILE], { runDir, backupBranch: BACKUP_1, targetRef: c2, root: dir });
-    if (stale.size === 0) pass('an older .bak is never taken for this run\'s copy');
-    else fail('a .bak older than the run must be ignored');
+    if (stale.sources.size === 0 && stale.lost.length === 0) {
+      pass('an older .bak is never taken for this run\'s copy; an unedited file is not reported lost');
+    } else {
+      fail(`a .bak older than the run must be ignored: ${JSON.stringify(stale.lost)}`);
+    }
+    rmSync(join(dir, `${FILE}.bak`));
+
+    // That parent goes on with its checkout when the .bak copy fails. With a
+    // committed customization in HEAD and no copy, the file is reported lost
+    // (apply() stops) rather than merged from upstream's own bytes.
+    write(dir, FILE, LOCAL1);
+    g('commit', '-qam', 'local customization');
+    g('checkout', c2, '--', FILE);
+    const failedCopy = bootstrapOverlaySources([FILE], { runDir, backupBranch: BACKUP_1, targetRef: c2, root: dir });
+    if (failedCopy.sources.size === 0 && JSON.stringify(failedCopy.lost) === JSON.stringify([FILE])) {
+      pass('a legacy parent\'s failed .bak copy over a committed customization is reported, not merged');
+    } else {
+      fail(`failed legacy copy: ${JSON.stringify(failedCopy)}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -499,7 +532,13 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
     fail(`parent order broken: ${JSON.stringify({ targetPair, basePair, dataRoot, bootstrapCopy, copyFailStop, bootstrapCheckout, copyRestore })}`);
   }
 
+  const lostStop = at('replaced overlaid file(s) without saving a copy');
   const plan = at('mergeSystemOverlays(overlayFiles, targetCommit');
+  if (lostStop !== -1 && lostStop < plan && /if \(overlayLost\.length > 0 && !updateForce\) \{\s*throw new Error/.test(body)) {
+    pass('child: stops before merging an updater file a legacy parent replaced without a copy');
+  } else {
+    fail('the lost-copy stop must come before the merge plan');
+  }
   const bootstrapStop = at('Overlaid updater file(s) cannot be merged', plan);
   const localEdits = at('locallyModifiedSystemFiles(updatePaths, targetCommit)', bootstrapStop);
   const configured = at('snapshotConfiguredTemplateVariantsAcrossProfiles(', localEdits);
@@ -516,8 +555,9 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
   } else {
     fail(`child order broken: ${JSON.stringify({ plan, bootstrapStop, localEdits, configured, conflictStop, checkout, writeMerged, writeRestore, commit, record })}`);
   }
-  const declarations = body.match(/localOverlayPaths\(ROOT, (\w+), dataRoot\)/g) || [];
-  if (declarations.length === 2 && declarations.every((d) => d.includes('overlayManifest'))
+  const declarations = body.match(/localOverlayPaths\(ROOT, (\w+), dataRoot, (\w+)\)/g) || [];
+  if (declarations.length === 2
+      && declarations.every((d) => d.includes('overlayManifest') && d.includes('overlayShipped'))
       && /const overlayManifest = mergePathLists\(SYSTEM_PATHS, remoteSystemPaths, installedSystemPaths\)/.test(body)) {
     pass('both processes validate declarations against the installed and target manifests together');
   } else {
@@ -526,8 +566,10 @@ console.log('\n🧪 Testing local system-file overlays (#4326)...');
   const checkoutFail = at('Update stopped while checking out');
   const checkoutRestore = at('restoreOverlayCopies(overlayMerges)', checkoutFail);
   const restores = body.split('restoreOverlayCopies(overlayMerges)').length - 1;
-  if (checkoutFail !== -1 && checkoutRestore > checkoutFail && checkoutRestore < at('throw err;', checkoutFail) + 20 && restores === 4) {
-    pass('saved overlays are put back on every failure path that restores from HEAD');
+  const finallyRestores = body.match(/\} finally \{[^}]*?restoreOverlayCopies\(overlayMerges\);\s*\}/g) || [];
+  if (checkoutFail !== -1 && checkoutRestore > checkoutFail && checkoutRestore < at('throw err;', checkoutFail) + 20
+      && restores === 4 && finallyRestores.length === 2) {
+    pass('saved overlays are put back on every failure path, after a revert that throws too');
   } else {
     fail(`restoreOverlayCopies calls: ${restores}`);
   }
